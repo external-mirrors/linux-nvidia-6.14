@@ -18,6 +18,7 @@
 #include <linux/errno.h>
 #include <linux/host1x_context_bus.h>
 #include <linux/iommu.h>
+#include <linux/iommufd.h>
 #include <linux/idr.h>
 #include <linux/err.h>
 #include <linux/pci.h>
@@ -45,6 +46,9 @@ static unsigned int iommu_def_domain_type __read_mostly;
 static bool iommu_dma_strict __read_mostly = IS_ENABLED(CONFIG_IOMMU_DEFAULT_DMA_STRICT);
 static u32 iommu_cmd_line __read_mostly;
 
+/* Tags used with xa_tag_pointer() in group->pasid_array */
+enum { IOMMU_PASID_ARRAY_DOMAIN = 0, IOMMU_PASID_ARRAY_HANDLE = 1 };
+
 struct iommu_group {
 	struct kobject kobj;
 	struct kobject *devices_kobj;
@@ -54,22 +58,14 @@ struct iommu_group {
 	void *iommu_data;
 	void (*iommu_data_release)(void *iommu_data);
 	char *name;
+	int id;
 	struct iommu_domain *default_domain;
 	struct iommu_domain *blocking_domain;
 	struct iommu_domain *domain;
 	struct list_head entry;
-	void *owner;
 	unsigned int owner_cnt;
-	int id;
-
-	/* Used by the device_group() callbacks */
-	u32 bus_data;
+	void *owner;
 };
-
-/*
- * Everything downstream of this group should share it.
- */
-#define BUS_DATA_PCI_NON_ISOLATED BIT(0)
 
 struct group_device {
 	struct list_head list;
@@ -360,7 +356,7 @@ static struct dev_iommu *dev_iommu_get(struct device *dev)
 	return param;
 }
 
-static void dev_iommu_free(struct device *dev)
+void dev_iommu_free(struct device *dev)
 {
 	struct dev_iommu *param = dev->iommu;
 
@@ -519,6 +515,13 @@ static void iommu_deinit_device(struct device *dev)
 #ifdef CONFIG_IOMMU_DMA
 	dev->dma_iommu = false;
 #endif
+}
+
+static struct iommu_domain *pasid_array_entry_to_domain(void *entry)
+{
+	if (xa_pointer_tag(entry) == IOMMU_PASID_ARRAY_DOMAIN)
+		return xa_untag_pointer(entry);
+	return ((struct iommu_attach_handle *)xa_untag_pointer(entry))->domain;
 }
 
 DEFINE_MUTEX(iommu_probe_device_lock);
@@ -1378,6 +1381,114 @@ int iommu_group_id(struct iommu_group *group)
 }
 EXPORT_SYMBOL_GPL(iommu_group_id);
 
+static struct iommu_group *get_pci_alias_group(struct pci_dev *pdev,
+					       unsigned long *devfns);
+
+/*
+ * To consider a PCI device isolated, we require ACS to support Source
+ * Validation, Request Redirection, Completer Redirection, and Upstream
+ * Forwarding.  This effectively means that devices cannot spoof their
+ * requester ID, requests and completions cannot be redirected, and all
+ * transactions are forwarded upstream, even as it passes through a
+ * bridge where the target device is downstream.
+ */
+#define REQ_ACS_FLAGS   (PCI_ACS_SV | PCI_ACS_RR | PCI_ACS_CR | PCI_ACS_UF)
+
+/*
+ * For multifunction devices which are not isolated from each other, find
+ * all the other non-isolated functions and look for existing groups.  For
+ * each function, we also need to look for aliases to or from other devices
+ * that may already have a group.
+ */
+static struct iommu_group *get_pci_function_alias_group(struct pci_dev *pdev,
+							unsigned long *devfns)
+{
+	struct pci_dev *tmp = NULL;
+	struct iommu_group *group;
+
+	if (!pdev->multifunction || pci_acs_enabled(pdev, REQ_ACS_FLAGS))
+		return NULL;
+
+	for_each_pci_dev(tmp) {
+		if (tmp == pdev || tmp->bus != pdev->bus ||
+		    PCI_SLOT(tmp->devfn) != PCI_SLOT(pdev->devfn) ||
+		    pci_acs_enabled(tmp, REQ_ACS_FLAGS))
+			continue;
+
+		group = get_pci_alias_group(tmp, devfns);
+		if (group) {
+			pci_dev_put(tmp);
+			return group;
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Look for aliases to or from the given device for existing groups. DMA
+ * aliases are only supported on the same bus, therefore the search
+ * space is quite small (especially since we're really only looking at pcie
+ * device, and therefore only expect multiple slots on the root complex or
+ * downstream switch ports).  It's conceivable though that a pair of
+ * multifunction devices could have aliases between them that would cause a
+ * loop.  To prevent this, we use a bitmap to track where we've been.
+ */
+static struct iommu_group *get_pci_alias_group(struct pci_dev *pdev,
+					       unsigned long *devfns)
+{
+	struct pci_dev *tmp = NULL;
+	struct iommu_group *group;
+
+	if (test_and_set_bit(pdev->devfn & 0xff, devfns))
+		return NULL;
+
+	group = iommu_group_get(&pdev->dev);
+	if (group)
+		return group;
+
+	for_each_pci_dev(tmp) {
+		if (tmp == pdev || tmp->bus != pdev->bus)
+			continue;
+
+		/* We alias them or they alias us */
+		if (pci_devs_are_dma_aliases(pdev, tmp)) {
+			group = get_pci_alias_group(tmp, devfns);
+			if (group) {
+				pci_dev_put(tmp);
+				return group;
+			}
+
+			group = get_pci_function_alias_group(tmp, devfns);
+			if (group) {
+				pci_dev_put(tmp);
+				return group;
+			}
+		}
+	}
+
+	return NULL;
+}
+
+struct group_for_pci_data {
+	struct pci_dev *pdev;
+	struct iommu_group *group;
+};
+
+/*
+ * DMA alias iterator callback, return the last seen device.  Stop and return
+ * the IOMMU group if we find one along the way.
+ */
+static int get_pci_alias_or_group(struct pci_dev *pdev, u16 alias, void *opaque)
+{
+	struct group_for_pci_data *data = opaque;
+
+	data->pdev = pdev;
+	data->group = iommu_group_get(&pdev->dev);
+
+	return data->group != NULL;
+}
+
 /*
  * Generic device_group call-back function. It just allocates one
  * iommu-group per device.
@@ -1409,345 +1520,71 @@ struct iommu_group *generic_single_device_group(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(generic_single_device_group);
 
-static struct iommu_group *pci_group_alloc_non_isolated(void)
-{
-	struct iommu_group *group;
-
-	group = iommu_group_alloc();
-	if (IS_ERR(group))
-		return group;
-	group->bus_data |= BUS_DATA_PCI_NON_ISOLATED;
-	return group;
-}
-
 /*
- * Ignoring quirks, all functions in the MFD need to be isolated from each other
- * and get their own groups, otherwise the whole MFD will share a group. Any
- * function that lacks explicit ACS isolation is assumed to be able to P2P
- * access any other function in the MFD.
+ * Use standard PCI bus topology, isolation features, and DMA alias quirks
+ * to find or create an IOMMU group for a device.
  */
-static bool pci_mfds_are_same_group(struct pci_dev *deva, struct pci_dev *devb)
-{
-	/* Are deva/devb functions in the same MFD? */
-	if (PCI_SLOT(deva->devfn) != PCI_SLOT(devb->devfn))
-		return false;
-	/* Don't understand what is happening, be conservative */
-	if (deva->multifunction != devb->multifunction)
-		return true;
-	if (!deva->multifunction)
-		return false;
-
-	/* Quirks can inhibit single MFD functions from combining into groups */
-	if (pci_mfd_isolated(deva) || pci_mfd_isolated(devb))
-		return false;
-
-	/* Can they reach each other's MMIO through P2P? */
-	return !pci_acs_enabled(deva, PCI_ACS_ISOLATED) ||
-	       !pci_acs_enabled(devb, PCI_ACS_ISOLATED);
-}
-
-static bool pci_devs_are_same_group(struct pci_dev *deva, struct pci_dev *devb)
-{
-	/*
-	 * This is allowed to return cycles: a,b -> b,c -> c,a can be aliases.
-	 */
-	if (pci_devs_are_dma_aliases(deva, devb))
-		return true;
-
-	return pci_mfds_are_same_group(deva, devb);
-}
-
-static struct iommu_group *pci_get_alias_group(struct pci_dev *pdev)
-{
-	struct pci_reachable_set devfns;
-	const unsigned int NR_DEVFNS = sizeof(devfns.devfns) * BITS_PER_BYTE;
-	unsigned int devfn;
-
-	/*
-	 * Look for existing groups on device aliases and multi-function ACS. If
-	 * we alias another device or another device aliases us, use the same
-	 * group.
-	 *
-	 * pci_reachable_set() should return the same bitmap if called for any
-	 * device in the set and we want all devices in the set to have the same
-	 * group.
-	 */
-	pci_reachable_set(pdev, &devfns, pci_devs_are_same_group);
-	/* start is known to have iommu_group_get() == NULL */
-	__clear_bit(pdev->devfn, devfns.devfns);
-
-	/*
-	 * When MFD functions are included in the set due to ACS we assume that
-	 * if ACS permits an internal loopback between functions it also permits
-	 * the loopback to go downstream if any function is a bridge.
-	 *
-	 * It is less clear what aliases mean when applied to a bridge. For now
-	 * be conservative and also propagate the group downstream.
-	 */
-	if (bitmap_empty(devfns.devfns, NR_DEVFNS))
-		return NULL;
-
-	for_each_set_bit(devfn, devfns.devfns, NR_DEVFNS) {
-		struct iommu_group *group;
-		struct pci_dev *pdev_slot;
-
-		pdev_slot = pci_get_slot(pdev->bus, devfn);
-		group = iommu_group_get(&pdev_slot->dev);
-		pci_dev_put(pdev_slot);
-		if (group) {
-			if (WARN_ON(!(group->bus_data &
-				      BUS_DATA_PCI_NON_ISOLATED)))
-				group->bus_data |= BUS_DATA_PCI_NON_ISOLATED;
-			return group;
-		}
-	}
-	return pci_group_alloc_non_isolated();
-}
-
-static struct iommu_group *pci_hierarchy_group(struct pci_dev *pdev)
-{
-	/*
-	 * SRIOV functions may resid on a virtual bus, jump directly to the PFs
-	 * bus in all cases.
-	 */
-	struct pci_bus *bus = pci_physfn(pdev)->bus;
-	struct iommu_group *group;
-
-	/* Nothing upstream of this */
-	if (pci_is_root_bus(bus))
-		return NULL;
-
-	/*
-	 * !self is only for SRIOV virtual busses which should have been
-	 * excluded above.
-	 */
-	if (WARN_ON(!bus->self))
-		return ERR_PTR(-EINVAL);
-
-	group = iommu_group_get(&bus->self->dev);
-	if (!group) {
-		/*
-		 * If the upstream bridge needs the same group as pdev then
-		 * there is no way for it's pci_device_group() to discover it.
-		 */
-		dev_err(&pdev->dev,
-			"PCI device is probing out of order, upstream bridge device of %s is not probed yet\n",
-			pci_name(bus->self));
-		return ERR_PTR(-EPROBE_DEFER);
-	}
-	if (group->bus_data & BUS_DATA_PCI_NON_ISOLATED)
-		return group;
-	iommu_group_put(group);
-	return NULL;
-}
-
-/*
- * For legacy PCI we have two main considerations when forming groups:
- *
- *  1) In PCI we can loose the RID inside the fabric, or some devices will use
- *     the wrong RID. The PCI core calls this aliasing, but from an IOMMU
- *     perspective it means that a PCI device may have multiple RIDs and a
- *     single RID may represent many PCI devices. This effectively means all the
- *     aliases must share a translation, thus group, because the IOMMU cannot
- *     tell devices apart.
- *
- *  2) PCI permits a bus segment to claim an address even if the transaction
- *     originates from an end point not the CPU. When it happens it is called
- *     peer to peer. Claiming a transaction in the middle of the bus hierarchy
- *     bypasses the IOMMU translation. The IOMMU subsystem rules require these
- *     devices to be placed in the same group because they lack isolation from
- *     each other. In PCI Express the ACS system can be used to inhibit this and
- *     force transactions to go to the IOMMU.
- *
- *     From a PCI perspective any given PCI bus is either isolating or
- *     non-isolating. Isolating means downstream originated transactions always
- *     progress toward the CPU and do not go to other devices on the bus
- *     segment, while non-isolating means downstream originated transactions can
- *     progress back downstream through another device on the bus segment.
- *
- *     Beyond buses a multi-function device or bridge can also allow
- *     transactions to loop back internally from one function to another.
- *
- *     Once a PCI bus becomes non isolating the entire downstream hierarchy of
- *     that bus becomes a single group.
- */
-static struct iommu_group *__pci_device_group(struct device *dev)
+struct iommu_group *pci_device_group(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
-	struct iommu_group *group;
-	struct pci_dev *real_pdev;
+	struct group_for_pci_data data;
+	struct pci_bus *bus;
+	struct iommu_group *group = NULL;
+	u64 devfns[4] = { 0 };
 
 	if (WARN_ON(!dev_is_pci(dev)))
 		return ERR_PTR(-EINVAL);
 
 	/*
-	 * Arches can supply a completely different PCI device that actually
-	 * does DMA.
+	 * Find the upstream DMA alias for the device.  A device must not
+	 * be aliased due to topology in order to have its own IOMMU group.
+	 * If we find an alias along the way that already belongs to a
+	 * group, use it.
 	 */
-	real_pdev = pci_real_dma_dev(pdev);
-	if (real_pdev != pdev) {
-		group = iommu_group_get(&real_pdev->dev);
-		if (!group) {
-			/*
-			 * The real_pdev has not had an iommu probed to it. We
-			 * can't create a new group here because there is no way
-			 * for pci_device_group(real_pdev) to pick it up.
-			 */
-			dev_err(dev,
-				"PCI device is probing out of order, real device of %s is not probed yet\n",
-				pci_name(real_pdev));
-			return ERR_PTR(-EPROBE_DEFER);
-		}
-		return group;
+	if (pci_for_each_dma_alias(pdev, get_pci_alias_or_group, &data))
+		return data.group;
+
+	pdev = data.pdev;
+
+	/*
+	 * Continue upstream from the point of minimum IOMMU granularity
+	 * due to aliases to the point where devices are protected from
+	 * peer-to-peer DMA by PCI ACS.  Again, if we find an existing
+	 * group, use it.
+	 */
+	for (bus = pdev->bus; !pci_is_root_bus(bus); bus = bus->parent) {
+		if (!bus->self)
+			continue;
+
+		if (pci_acs_path_enabled(bus->self, NULL, REQ_ACS_FLAGS))
+			break;
+
+		pdev = bus->self;
+
+		group = iommu_group_get(&pdev->dev);
+		if (group)
+			return group;
 	}
 
-	if (pdev->dev_flags & PCI_DEV_FLAGS_BRIDGE_XLATE_ROOT)
-		return iommu_group_alloc();
-
-	/* Anything upstream of this enforcing non-isolated? */
-	group = pci_hierarchy_group(pdev);
+	/*
+	 * Look for existing groups on device aliases.  If we alias another
+	 * device or another device aliases us, use the same group.
+	 */
+	group = get_pci_alias_group(pdev, (unsigned long *)devfns);
 	if (group)
 		return group;
 
-	switch (pci_bus_isolated(pci_physfn(pdev)->bus)) {
-	case PCIE_ISOLATED:
-		/* Check multi-function groups and same-bus devfn aliases */
-		group = pci_get_alias_group(pdev);
-		if (group)
-			return group;
-
-		/* No shared group found, allocate new */
-		return iommu_group_alloc();
-
 	/*
-	 * On legacy PCI there is no RID at an electrical level. On PCI-X the
-	 * RID of the bridge may be used in some cases instead of the
-	 * downstream's RID. This creates aliasing problems. PCI/PCI-X doesn't
-	 * provide isolation either. The end result is that as soon as we hit a
-	 * PCI/PCI-X bus we switch to non-isolated for the whole downstream for
-	 * both aliasing and isolation reasons. The bridge has to be included in
-	 * the group because of the aliasing.
+	 * Look for existing groups on non-isolated functions on the same
+	 * slot and aliases of those funcions, if any.  No need to clear
+	 * the search bitmap, the tested devfns are still valid.
 	 */
-	case PCI_BRIDGE_NON_ISOLATED:
-	/* A PCIe switch where the USP has MMIO and is not isolated. */
-	case PCIE_NON_ISOLATED:
-		group = iommu_group_get(&pdev->bus->self->dev);
-		if (WARN_ON(!group))
-			return ERR_PTR(-EINVAL);
-		/*
-		 * No need to be concerned with aliases here since we are going
-		 * to put the entire downstream tree in the bridge/USP's group.
-		 */
-		group->bus_data |= BUS_DATA_PCI_NON_ISOLATED;
+	group = get_pci_function_alias_group(pdev, (unsigned long *)devfns);
+	if (group)
 		return group;
 
-	/*
-	 * It is a PCI bus and the upstream bridge/port does not alias or allow
-	 * P2P.
-	 */
-	case PCI_BUS_NON_ISOLATED:
-	/*
-	 * It is a PCIe switch and the DSP cannot reach the USP. The DSP's
-	 * are not isolated from each other and share a group.
-	 */
-	case PCIE_SWITCH_DSP_NON_ISOLATED: {
-		struct pci_dev *piter = NULL;
-
-		/*
-		 * All the downstream devices on the bus share a group. If this
-		 * is a PCIe switch then they will all be DSPs
-		 */
-		for_each_pci_dev(piter) {
-			if (piter->bus != pdev->bus)
-				continue;
-			group = iommu_group_get(&piter->dev);
-			if (group) {
-				pci_dev_put(piter);
-				if (WARN_ON(!(group->bus_data &
-					      BUS_DATA_PCI_NON_ISOLATED)))
-					group->bus_data |=
-						BUS_DATA_PCI_NON_ISOLATED;
-				return group;
-			}
-		}
-		return pci_group_alloc_non_isolated();
-	}
-	default:
-		break;
-	}
-	WARN_ON(true);
-	return ERR_PTR(-EINVAL);
-}
-
-struct check_group_aliases_data {
-	struct pci_dev *pdev;
-	struct iommu_group *group;
-};
-
-static void pci_check_group(const struct check_group_aliases_data *data,
-			    u16 alias, struct pci_dev *pdev)
-{
-	struct iommu_group *group;
-
-	group = iommu_group_get(&pdev->dev);
-	if (!group)
-		return;
-
-	if (group != data->group)
-		dev_err(&data->pdev->dev,
-			"During group construction alias processing needed dev %s alias %x to have the same group but %u != %u\n",
-			pci_name(pdev), alias, data->group->id, group->id);
-	iommu_group_put(group);
-}
-
-static int pci_check_group_aliases(struct pci_dev *pdev, u16 alias,
-				   void *opaque)
-{
-	const struct check_group_aliases_data *data = opaque;
-
-	/*
-	 * Sometimes when a PCIe-PCI bridge is performing transactions on behalf
-	 * of its subordinate bus it uses devfn=0 on the subordinate bus as the
-	 * alias. This means that 0 will alias with all devfns on the
-	 * subordinate bus and so we expect to see those in the same group. pdev
-	 * in this case is the bridge itself and pdev->bus is the primary bus of
-	 * the bridge.
-	 */
-	if (pdev->bus->number != PCI_BUS_NUM(alias)) {
-		struct pci_dev *piter = NULL;
-
-		for_each_pci_dev(piter) {
-			if (pci_domain_nr(pdev->bus) ==
-				    pci_domain_nr(piter->bus) &&
-			    PCI_BUS_NUM(alias) == pdev->bus->number)
-				pci_check_group(data, alias, piter);
-		}
-	} else {
-		pci_check_group(data, alias, pdev);
-	}
-
-	return 0;
-}
-
-struct iommu_group *pci_device_group(struct device *dev)
-{
-	struct iommu_group *group = __pci_device_group(dev);
-
-	if (!IS_ERR(group)) {
-		struct check_group_aliases_data data = {
-			.pdev = to_pci_dev(dev), .group = group
-		};
-
-		/*
-		 * The IOMMU driver should use pci_for_each_dma_alias() to
-		 * figure out what RIDs to program and the core requires all the
-		 * RIDs to fall within the same group. Validate that everything
-		 * worked properly.
-		 */
-		pci_for_each_dma_alias(data.pdev, pci_check_group_aliases,
-				       &data);
-	}
-	return group;
+	/* No shared group found, allocate new */
+	return iommu_group_alloc();
 }
 EXPORT_SYMBOL_GPL(pci_device_group);
 
@@ -1772,15 +1609,13 @@ static struct iommu_domain *__iommu_alloc_identity_domain(struct device *dev)
 	if (ops->identity_domain)
 		return ops->identity_domain;
 
-	/* Older drivers create the identity domain via ops->domain_alloc() */
-	if (!ops->domain_alloc)
+	if (ops->domain_alloc_identity) {
+		domain = ops->domain_alloc_identity(dev);
+		if (IS_ERR(domain))
+			return domain;
+	} else {
 		return ERR_PTR(-EOPNOTSUPP);
-
-	domain = ops->domain_alloc(IOMMU_DOMAIN_IDENTITY);
-	if (IS_ERR(domain))
-		return domain;
-	if (!domain)
-		return ERR_PTR(-ENOMEM);
+	}
 
 	iommu_domain_init(domain, IOMMU_DOMAIN_IDENTITY, ops);
 	return domain;
@@ -2127,8 +1962,10 @@ void iommu_set_fault_handler(struct iommu_domain *domain,
 					iommu_fault_handler_t handler,
 					void *token)
 {
-	BUG_ON(!domain);
+	if (WARN_ON(!domain || domain->cookie_type != IOMMU_COOKIE_NONE))
+		return;
 
+	domain->cookie_type = IOMMU_COOKIE_FAULT_HANDLER;
 	domain->handler = handler;
 	domain->handler_token = token;
 }
@@ -2166,8 +2003,10 @@ __iommu_paging_domain_alloc_flags(struct device *dev, unsigned int type,
 		domain = ops->domain_alloc_paging(dev);
 	else if (ops->domain_alloc_paging_flags)
 		domain = ops->domain_alloc_paging_flags(dev, flags, NULL);
+#if IS_ENABLED(CONFIG_FSL_PAMU)
 	else if (ops->domain_alloc && !flags)
 		domain = ops->domain_alloc(IOMMU_DOMAIN_UNMANAGED);
+#endif
 	else
 		return ERR_PTR(-EOPNOTSUPP);
 
@@ -2198,9 +2037,19 @@ EXPORT_SYMBOL_GPL(iommu_paging_domain_alloc_flags);
 
 void iommu_domain_free(struct iommu_domain *domain)
 {
-	if (domain->type == IOMMU_DOMAIN_SVA)
+	switch (domain->cookie_type) {
+	case IOMMU_COOKIE_DMA_IOVA:
+		iommu_put_dma_cookie(domain);
+		break;
+	case IOMMU_COOKIE_DMA_MSI:
+		iommu_put_msi_cookie(domain);
+		break;
+	case IOMMU_COOKIE_SVA:
 		mmdrop(domain->mm);
-	iommu_put_dma_cookie(domain);
+		break;
+	default:
+		break;
+	}
 	if (domain->ops->free)
 		domain->ops->free(domain);
 }
@@ -2324,6 +2173,17 @@ struct iommu_domain *iommu_get_dma_domain(struct device *dev)
 	return dev->iommu_group->default_domain;
 }
 
+static void *iommu_make_pasid_array_entry(struct iommu_domain *domain,
+					  struct iommu_attach_handle *handle)
+{
+	if (handle) {
+		handle->domain = domain;
+		return xa_tag_pointer(handle, IOMMU_PASID_ARRAY_HANDLE);
+	}
+
+	return xa_tag_pointer(domain, IOMMU_PASID_ARRAY_DOMAIN);
+}
+
 static int __iommu_attach_group(struct iommu_domain *domain,
 				struct iommu_group *group)
 {
@@ -2363,32 +2223,6 @@ int iommu_attach_group(struct iommu_domain *domain, struct iommu_group *group)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(iommu_attach_group);
-
-/**
- * iommu_group_replace_domain - replace the domain that a group is attached to
- * @group: IOMMU group that will be attached to the new domain
- * @new_domain: new IOMMU domain to replace with
- *
- * This API allows the group to switch domains without being forced to go to
- * the blocking domain in-between.
- *
- * If the currently attached domain is a core domain (e.g. a default_domain),
- * it will act just like the iommu_attach_group().
- */
-int iommu_group_replace_domain(struct iommu_group *group,
-			       struct iommu_domain *new_domain)
-{
-	int ret;
-
-	if (!new_domain)
-		return -EINVAL;
-
-	mutex_lock(&group->mutex);
-	ret = __iommu_group_set_domain(group, new_domain);
-	mutex_unlock(&group->mutex);
-	return ret;
-}
-EXPORT_SYMBOL_NS_GPL(iommu_group_replace_domain, "IOMMUFD_INTERNAL");
 
 static int __iommu_device_set_domain(struct iommu_group *group,
 				     struct device *dev,
@@ -2866,7 +2700,8 @@ int report_iommu_fault(struct iommu_domain *domain, struct device *dev,
 	 * if upper layers showed interest and installed a fault handler,
 	 * invoke it.
 	 */
-	if (domain->handler)
+	if (domain->cookie_type == IOMMU_COOKIE_FAULT_HANDLER &&
+	    domain->handler)
 		ret = domain->handler(domain, dev, iova, flags,
 						domain->handler_token);
 
@@ -3026,7 +2861,6 @@ void iommu_fwspec_free(struct device *dev)
 		dev_iommu_fwspec_set(dev, NULL);
 	}
 }
-EXPORT_SYMBOL_GPL(iommu_fwspec_free);
 
 int iommu_fwspec_add_ids(struct device *dev, const u32 *ids, int num_ids)
 {
@@ -3505,7 +3339,8 @@ static void iommu_remove_dev_pasid(struct device *dev, ioasid_t pasid,
 }
 
 static int __iommu_set_group_pasid(struct iommu_domain *domain,
-				   struct iommu_group *group, ioasid_t pasid)
+				   struct iommu_group *group, ioasid_t pasid,
+				   struct iommu_domain *old)
 {
 	struct group_device *device, *last_gdev;
 	int ret;
@@ -3513,7 +3348,7 @@ static int __iommu_set_group_pasid(struct iommu_domain *domain,
 	for_each_group_device(group, device) {
 		if (device->dev->iommu->max_pasids > 0) {
 			ret = domain->ops->set_dev_pasid(domain, device->dev,
-							 pasid, NULL);
+							 pasid, old);
 			if (ret)
 				goto err_revert;
 		}
@@ -3526,8 +3361,18 @@ err_revert:
 	for_each_group_device(group, device) {
 		if (device == last_gdev)
 			break;
-		if (device->dev->iommu->max_pasids > 0)
-			iommu_remove_dev_pasid(device->dev, pasid, domain);
+		if (device->dev->iommu->max_pasids > 0) {
+			/*
+			 * If no old domain, undo the succeeded devices/pasid.
+			 * Otherwise, rollback the succeeded devices/pasid to
+			 * the old domain. And it is a driver bug to fail
+			 * attaching with a previously good domain.
+			 */
+			if (!old ||
+			    WARN_ON(old->ops->set_dev_pasid(old, device->dev,
+							    pasid, domain)))
+				iommu_remove_dev_pasid(device->dev, pasid, domain);
+		}
 	}
 	return ret;
 }
@@ -3551,6 +3396,9 @@ static void __iommu_remove_group_pasid(struct iommu_group *group,
  * @pasid: the pasid of the device.
  * @handle: the attach handle.
  *
+ * Caller should always provide a new handle to avoid race with the paths
+ * that have lockless reference to handle if it intends to pass a valid handle.
+ *
  * Return: 0 on success, or an error.
  */
 int iommu_attach_device_pasid(struct iommu_domain *domain,
@@ -3561,6 +3409,7 @@ int iommu_attach_device_pasid(struct iommu_domain *domain,
 	struct iommu_group *group = dev->iommu_group;
 	struct group_device *device;
 	const struct iommu_ops *ops;
+	void *entry;
 	int ret;
 
 	if (!group)
@@ -3590,21 +3439,127 @@ int iommu_attach_device_pasid(struct iommu_domain *domain,
 		}
 	}
 
-	if (handle)
-		handle->domain = domain;
+	entry = iommu_make_pasid_array_entry(domain, handle);
 
-	ret = xa_insert(&group->pasid_array, pasid, handle, GFP_KERNEL);
+	/*
+	 * Entry present is a failure case. Use xa_insert() instead of
+	 * xa_reserve().
+	 */
+	ret = xa_insert(&group->pasid_array, pasid, XA_ZERO_ENTRY, GFP_KERNEL);
 	if (ret)
 		goto out_unlock;
 
-	ret = __iommu_set_group_pasid(domain, group, pasid);
-	if (ret)
-		xa_erase(&group->pasid_array, pasid);
+	ret = __iommu_set_group_pasid(domain, group, pasid, NULL);
+	if (ret) {
+		xa_release(&group->pasid_array, pasid);
+		goto out_unlock;
+	}
+
+	/*
+	 * The xa_insert() above reserved the memory, and the group->mutex is
+	 * held, this cannot fail. The new domain cannot be visible until the
+	 * operation succeeds as we cannot tolerate PRIs becoming concurrently
+	 * queued and then failing attach.
+	 */
+	WARN_ON(xa_is_err(xa_store(&group->pasid_array,
+				   pasid, entry, GFP_KERNEL)));
+
 out_unlock:
 	mutex_unlock(&group->mutex);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(iommu_attach_device_pasid);
+
+/**
+ * iommu_replace_device_pasid - Replace the domain that a specific pasid
+ *                              of the device is attached to
+ * @domain: the new iommu domain
+ * @dev: the attached device.
+ * @pasid: the pasid of the device.
+ * @handle: the attach handle.
+ *
+ * This API allows the pasid to switch domains. The @pasid should have been
+ * attached. Otherwise, this fails. The pasid will keep the old configuration
+ * if replacement failed.
+ *
+ * Caller should always provide a new handle to avoid race with the paths
+ * that have lockless reference to handle if it intends to pass a valid handle.
+ *
+ * Return 0 on success, or an error.
+ */
+int iommu_replace_device_pasid(struct iommu_domain *domain,
+			       struct device *dev, ioasid_t pasid,
+			       struct iommu_attach_handle *handle)
+{
+	/* Caller must be a probed driver on dev */
+	struct iommu_group *group = dev->iommu_group;
+	struct iommu_attach_handle *entry;
+	struct iommu_domain *curr_domain;
+	void *curr;
+	int ret;
+
+	if (!group)
+		return -ENODEV;
+
+	if (!domain->ops->set_dev_pasid)
+		return -EOPNOTSUPP;
+
+	if (dev_iommu_ops(dev) != domain->owner ||
+	    pasid == IOMMU_NO_PASID || !handle)
+		return -EINVAL;
+
+	mutex_lock(&group->mutex);
+	entry = iommu_make_pasid_array_entry(domain, handle);
+	curr = xa_cmpxchg(&group->pasid_array, pasid, NULL,
+			  XA_ZERO_ENTRY, GFP_KERNEL);
+	if (xa_is_err(curr)) {
+		ret = xa_err(curr);
+		goto out_unlock;
+	}
+
+	/*
+	 * No domain (with or without handle) attached, hence not
+	 * a replace case.
+	 */
+	if (!curr) {
+		xa_release(&group->pasid_array, pasid);
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	/*
+	 * Reusing handle is problematic as there are paths that refers
+	 * the handle without lock. To avoid race, reject the callers that
+	 * attempt it.
+	 */
+	if (curr == entry) {
+		WARN_ON(1);
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	curr_domain = pasid_array_entry_to_domain(curr);
+	ret = 0;
+
+	if (curr_domain != domain) {
+		ret = __iommu_set_group_pasid(domain, group,
+					      pasid, curr_domain);
+		if (ret)
+			goto out_unlock;
+	}
+
+	/*
+	 * The above xa_cmpxchg() reserved the memory, and the
+	 * group->mutex is held, this cannot fail.
+	 */
+	WARN_ON(xa_is_err(xa_store(&group->pasid_array,
+				   pasid, entry, GFP_KERNEL)));
+
+out_unlock:
+	mutex_unlock(&group->mutex);
+	return ret;
+}
+EXPORT_SYMBOL_NS_GPL(iommu_replace_device_pasid, "IOMMUFD_INTERNAL");
 
 /*
  * iommu_detach_device_pasid() - Detach the domain from pasid of device
@@ -3673,13 +3628,17 @@ struct iommu_attach_handle *
 iommu_attach_handle_get(struct iommu_group *group, ioasid_t pasid, unsigned int type)
 {
 	struct iommu_attach_handle *handle;
+	void *entry;
 
 	xa_lock(&group->pasid_array);
-	handle = xa_load(&group->pasid_array, pasid);
-	if (!handle)
+	entry = xa_load(&group->pasid_array, pasid);
+	if (!entry || xa_pointer_tag(entry) != IOMMU_PASID_ARRAY_HANDLE) {
 		handle = ERR_PTR(-ENOENT);
-	else if (type && handle->domain->type != type)
-		handle = ERR_PTR(-EBUSY);
+	} else {
+		handle = xa_untag_pointer(entry);
+		if (type && handle->domain->type != type)
+			handle = ERR_PTR(-EBUSY);
+	}
 	xa_unlock(&group->pasid_array);
 
 	return handle;
@@ -3697,30 +3656,43 @@ EXPORT_SYMBOL_NS_GPL(iommu_attach_handle_get, "IOMMUFD_INTERNAL");
  * This is a variant of iommu_attach_group(). It allows the caller to provide
  * an attach handle and use it when the domain is attached. This is currently
  * used by IOMMUFD to deliver the I/O page faults.
+ *
+ * Caller should always provide a new handle to avoid race with the paths
+ * that have lockless reference to handle.
  */
 int iommu_attach_group_handle(struct iommu_domain *domain,
 			      struct iommu_group *group,
 			      struct iommu_attach_handle *handle)
 {
+	void *entry;
 	int ret;
 
-	if (handle)
-		handle->domain = domain;
+	if (!handle)
+		return -EINVAL;
 
 	mutex_lock(&group->mutex);
-	ret = xa_insert(&group->pasid_array, IOMMU_NO_PASID, handle, GFP_KERNEL);
+	entry = iommu_make_pasid_array_entry(domain, handle);
+	ret = xa_insert(&group->pasid_array,
+			IOMMU_NO_PASID, XA_ZERO_ENTRY, GFP_KERNEL);
 	if (ret)
-		goto err_unlock;
+		goto out_unlock;
 
 	ret = __iommu_attach_group(domain, group);
-	if (ret)
-		goto err_erase;
-	mutex_unlock(&group->mutex);
+	if (ret) {
+		xa_release(&group->pasid_array, IOMMU_NO_PASID);
+		goto out_unlock;
+	}
 
-	return 0;
-err_erase:
-	xa_erase(&group->pasid_array, IOMMU_NO_PASID);
-err_unlock:
+	/*
+	 * The xa_insert() above reserved the memory, and the group->mutex is
+	 * held, this cannot fail. The new domain cannot be visible until the
+	 * operation succeeds as we cannot tolerate PRIs becoming concurrently
+	 * queued and then failing attach.
+	 */
+	WARN_ON(xa_is_err(xa_store(&group->pasid_array,
+				   IOMMU_NO_PASID, entry, GFP_KERNEL)));
+
+out_unlock:
 	mutex_unlock(&group->mutex);
 	return ret;
 }
@@ -3750,33 +3722,37 @@ EXPORT_SYMBOL_NS_GPL(iommu_detach_group_handle, "IOMMUFD_INTERNAL");
  * @new_domain: new IOMMU domain to replace with
  * @handle: attach handle
  *
- * This is a variant of iommu_group_replace_domain(). It allows the caller to
- * provide an attach handle for the new domain and use it when the domain is
- * attached.
+ * This API allows the group to switch domains without being forced to go to
+ * the blocking domain in-between. It allows the caller to provide an attach
+ * handle for the new domain and use it when the domain is attached.
+ *
+ * If the currently attached domain is a core domain (e.g. a default_domain),
+ * it will act just like the iommu_attach_group_handle().
+ *
+ * Caller should always provide a new handle to avoid race with the paths
+ * that have lockless reference to handle.
  */
 int iommu_replace_group_handle(struct iommu_group *group,
 			       struct iommu_domain *new_domain,
 			       struct iommu_attach_handle *handle)
 {
-	void *curr;
+	void *curr, *entry;
 	int ret;
 
-	if (!new_domain)
+	if (!new_domain || !handle)
 		return -EINVAL;
 
 	mutex_lock(&group->mutex);
-	if (handle) {
-		ret = xa_reserve(&group->pasid_array, IOMMU_NO_PASID, GFP_KERNEL);
-		if (ret)
-			goto err_unlock;
-		handle->domain = new_domain;
-	}
+	entry = iommu_make_pasid_array_entry(new_domain, handle);
+	ret = xa_reserve(&group->pasid_array, IOMMU_NO_PASID, GFP_KERNEL);
+	if (ret)
+		goto err_unlock;
 
 	ret = __iommu_group_set_domain(group, new_domain);
 	if (ret)
 		goto err_release;
 
-	curr = xa_store(&group->pasid_array, IOMMU_NO_PASID, handle, GFP_KERNEL);
+	curr = xa_store(&group->pasid_array, IOMMU_NO_PASID, entry, GFP_KERNEL);
 	WARN_ON(xa_is_err(curr));
 
 	mutex_unlock(&group->mutex);
@@ -3789,3 +3765,45 @@ err_unlock:
 	return ret;
 }
 EXPORT_SYMBOL_NS_GPL(iommu_replace_group_handle, "IOMMUFD_INTERNAL");
+
+#if IS_ENABLED(CONFIG_IRQ_MSI_IOMMU)
+/**
+ * iommu_dma_prepare_msi() - Map the MSI page in the IOMMU domain
+ * @desc: MSI descriptor, will store the MSI page
+ * @msi_addr: MSI target address to be mapped
+ *
+ * The implementation of sw_msi() should take msi_addr and map it to
+ * an IOVA in the domain and call msi_desc_set_iommu_msi_iova() with the
+ * mapping information.
+ *
+ * Return: 0 on success or negative error code if the mapping failed.
+ */
+int iommu_dma_prepare_msi(struct msi_desc *desc, phys_addr_t msi_addr)
+{
+	struct device *dev = msi_desc_to_dev(desc);
+	struct iommu_group *group = dev->iommu_group;
+	int ret = 0;
+
+	if (!group)
+		return 0;
+
+	mutex_lock(&group->mutex);
+	/* An IDENTITY domain must pass through */
+	if (group->domain && group->domain->type != IOMMU_DOMAIN_IDENTITY) {
+		switch (group->domain->cookie_type) {
+		case IOMMU_COOKIE_DMA_MSI:
+		case IOMMU_COOKIE_DMA_IOVA:
+			ret = iommu_dma_sw_msi(group->domain, desc, msi_addr);
+			break;
+		case IOMMU_COOKIE_IOMMUFD:
+			ret = iommufd_sw_msi(group->domain, desc, msi_addr);
+			break;
+		default:
+			ret = -EOPNOTSUPP;
+			break;
+		}
+	}
+	mutex_unlock(&group->mutex);
+	return ret;
+}
+#endif /* CONFIG_IRQ_MSI_IOMMU */
