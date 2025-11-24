@@ -1,3 +1,24 @@
+linux-nvidia-6.14 (6.14.0-1015.15) noble; urgency=medium
+
+  * noble/linux-nvidia-6.14: 6.14.0-1015.15 -proposed tracker (LP: #2132365)
+
+  * Backport the v6.15, v6.16, v6.17 mlx5 patches (LP: #2124107)
+    - NVIDIA: SAUCE: net/mlx5e: Open code netdev_trylock()
+    - NVIDIA: SAUCE: Revert "eth: bnxt: remove most dependencies on RTNL"
+
+  * Make perf counters accessible from sched_ext schedulers (LP: #2131947)
+    - bpf: Make perf_event_read_output accessible in all program types.
+
+  * NULL pointer dereference during vEGM Libvirt VM lifecycle (LP: #2131582)
+    - NVIDIA: SAUCE: vfio/nvgrace-egm: Prevent double-unregister of
+      pfn_address_space
+
+  * Add two more Spark iGPU IDs for the existing iommu quirk (LP: #2132033)
+    - NVIDIA: SAUCE: iommu/arm-smmu-v3: Add two more DGX Spark iGPU IDs for
+      existing iommu quirk
+
+ -- Jacob Martin <jacob.martin@canonical.com>  Mon, 24 Nov 2025 17:00:33 -0600
+
 linux-nvidia-6.14 (6.14.0-1014.14) noble; urgency=medium
 
   * noble/linux-nvidia-6.14: 6.14.0-1014.14 -proposed tracker (LP: #2131580)
